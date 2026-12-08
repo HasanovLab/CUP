@@ -1,0 +1,757 @@
+---
+title: "CUP and REF Cohort Preprocessing"
+author: "Bayan"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+# Overview
+
+This script reproduces the final clinical and genomic preprocessing used for the manuscript analysis.
+
+The workflow:
+
+1. Loads the AACR GENIE clinical and genomic matrices.
+2. Restricts patients to age 18–89 years.
+3. Defines CUP and reference (REF) candidates.
+4. Retains one representative sample per patient using the prespecified hierarchy.
+5. Excludes rare and prespecified ineligible REF cancer types.
+6. Derives overall survival from sequencing age to death or last contact.
+7. Removes patients without usable positive overall survival.
+8. Restricts the genomic matrix to the final clinical cohort.
+9. Retains all five genomic states: mutation (Mt), wild-type (Wd), amplification/gain (Ad), deletion/loss (Dd), and copy-number-neutral (Nl/NL).
+10. Retains genomic features evaluable in at least 70% of REF samples.
+11. Keeps patients with complete data across the selected genomic features and creates the final REF and CUP analysis matrices.
+
+No clustering or survival modeling is performed in this preprocessing script.
+
+# Packages
+
+```{r packages}
+library(data.table)
+```
+
+# Input files
+
+Run this notebook from the directory containing:
+
+- `GENIE_clinical_data.csv`
+- `GENIE_genomic_matrix.csv`
+
+```{r files}
+clinical_file <- "GENIE_clinical_data.csv"
+genomic_file <- "GENIE_genomic_matrix.csv"
+```
+
+# Load data
+
+```{r load_data}
+clinical <- fread(
+  clinical_file,
+  na.strings = c("", "NA")
+)
+
+genomic <- fread(
+  genomic_file,
+  na.strings = c("", "NA"),
+  showProgress = TRUE
+)
+
+stopifnot("PATIENT_ID" %in% names(clinical))
+stopifnot("SAMPLE_ID" %in% names(clinical))
+stopifnot("SAMPLE_ID" %in% names(genomic))
+
+cat("Clinical samples:", nrow(clinical), "\n")
+cat("Clinical patients:", uniqueN(clinical$PATIENT_ID), "\n")
+cat("Genomic samples:", nrow(genomic), "\n")
+```
+
+# Clinical cohort selection
+
+## Age 18–89 years
+
+```{r age_filter}
+clinical_work <- copy(clinical)
+
+clinical_work[
+  ,
+  AGE_NUM := suppressWarnings(
+    as.numeric(AGE_AT_SEQ_REPORT)
+  )
+]
+
+clinical_work <- clinical_work[
+  !is.na(AGE_NUM) &
+  AGE_NUM >= 18 &
+  AGE_NUM <= 89
+]
+
+cat(
+  "Patients after age restriction:",
+  uniqueN(clinical_work$PATIENT_ID),
+  "\n"
+)
+```
+
+## Define CUP and REF candidates
+
+CUP is defined from the broad `Cancer of Unknown Primary` category.
+
+NETNOS and NECNOS cases originally categorized as CUP are reassigned to the REF eligibility pathway.
+
+Known-primary REF candidates are restricted to primary or metastatic specimens.
+
+```{r define_groups}
+clinical_work[
+  ,
+  Group := NA_character_
+]
+
+clinical_work[
+  CANCER_TYPE == "Cancer of Unknown Primary" &
+  !ONCOTREE_CODE %in% c("NETNOS", "NECNOS"),
+  Group := "CUP"
+]
+
+clinical_work[
+  CANCER_TYPE == "Cancer of Unknown Primary" &
+  ONCOTREE_CODE %in% c("NETNOS", "NECNOS"),
+  Group := "REF_CUP"
+]
+
+clinical_work[
+  is.na(Group) &
+  SAMPLE_TYPE %in% c("Primary", "Metastasis"),
+  Group := "REF_unreviewed"
+]
+
+clinical_work <- clinical_work[
+  !is.na(Group)
+]
+
+clinical_work[
+  Group == "REF_CUP",
+  Group := "REF_unreviewed"
+]
+
+cat("\nEligible samples before one-sample selection:\n")
+
+print(
+  clinical_work[
+    ,
+    .(
+      Samples = .N,
+      Patients = uniqueN(PATIENT_ID)
+    ),
+    by = Group
+  ]
+)
+```
+
+## Select one representative sample per patient
+
+The hierarchy is:
+
+1. REF over CUP.
+2. Within REF, metastatic over primary specimens.
+3. If multiple eligible samples remain, earliest sequencing age.
+
+```{r representative_sample}
+clinical_work[
+  ,
+  REF_priority := fifelse(
+    Group == "REF_unreviewed",
+    1L,
+    2L
+  )
+]
+
+clinical_work[
+  ,
+  SAMPLE_priority := fifelse(
+    SAMPLE_TYPE == "Metastasis",
+    1L,
+    fifelse(
+      SAMPLE_TYPE == "Primary",
+      2L,
+      3L
+    )
+  )
+]
+
+setorder(
+  clinical_work,
+  PATIENT_ID,
+  REF_priority,
+  SAMPLE_priority,
+  AGE_NUM
+)
+
+clinical_selected <- clinical_work[
+  ,
+  .SD[1],
+  by = PATIENT_ID
+]
+
+stopifnot(
+  clinical_selected[
+    ,
+    .N,
+    by = PATIENT_ID
+  ][
+    N > 1,
+    .N
+  ] == 0
+)
+
+# CUP samples are treated as metastatic for the analysis.
+clinical_selected[
+  Group == "CUP",
+  SAMPLE_TYPE := "Metastasis"
+]
+
+# NETNOS/NECNOS cases routed through REF may carry a nonstandard sample label.
+# Preserve the original study handling by treating retained CUP-coded REF cases
+# as metastatic when their sample type is not already Primary/Metastasis.
+clinical_selected[
+  Group == "REF_unreviewed" &
+  CANCER_TYPE == "Cancer of Unknown Primary" &
+  !SAMPLE_TYPE %in% c("Primary", "Metastasis"),
+  SAMPLE_TYPE := "Metastasis"
+]
+
+cat(
+  "Patients after one-sample selection:",
+  nrow(clinical_selected),
+  "\n"
+)
+```
+
+## Remove rare REF cancer types
+
+REF cancer types represented by fewer than 10 retained patients are excluded. CUP is unaffected.
+
+```{r rare_ref_filter}
+ref_counts <- clinical_selected[
+  Group == "REF_unreviewed",
+  .(
+    Patients = uniqueN(PATIENT_ID)
+  ),
+  by = CANCER_TYPE
+]
+
+rare_ref_types <- ref_counts[
+  Patients < 10,
+  CANCER_TYPE
+]
+
+clinical_selected <- clinical_selected[
+  !(
+    Group == "REF_unreviewed" &
+    CANCER_TYPE %in% rare_ref_types
+  )
+]
+
+cat(
+  "Rare REF cancer types removed:",
+  length(rare_ref_types),
+  "\n"
+)
+```
+
+## Exclude prespecified REF cancer types
+
+```{r ref_exclusions}
+exclude_cancer_types <- c(
+  "Glioma",
+  "CNS Cancer",
+  "Skin Cancer, Non-Melanoma",
+  "Leukemia",
+  "UNKNOWN",
+  "Mature T and NK Neoplasms",
+  "Myeloproliferative Neoplasms",
+  "Myelodysplastic Syndromes",
+  "Histiocytosis",
+  "B-Lymphoblastic Leukemia/Lymphoma",
+  "Sellar Tumor",
+  "Miscellaneous Brain Tumor",
+  "Other Cancer",
+  "Miscellaneous Neuroepithelial Tumor",
+  "Myelodysplastic/Myeloproliferative Neoplasms",
+  "Melanocytoma",
+  "Blood Cancer, NOS",
+  "T-Lymphoblastic Leukemia/Lymphoma",
+  "Tubular Adenoma of the Colon",
+  "Pineal Tumor",
+  "Mastocytosis",
+  "Adrenocortical Adenoma",
+  "Soft Tissue Cancer"
+)
+
+clinical_selected <- clinical_selected[
+  !(
+    Group == "REF_unreviewed" &
+    CANCER_TYPE %in% exclude_cancer_types
+  )
+]
+
+cat("\nClinical cohort before survival filtering:\n")
+
+print(
+  clinical_selected[
+    ,
+    .(
+      Patients = .N
+    ),
+    by = Group
+  ]
+)
+```
+
+# Overall survival derivation
+
+Overall survival is calculated from approximate sequencing age to death or last contact.
+
+`AGE_AT_SEQ_REPORT` is recorded in completed years; sequencing age is therefore approximated as age × 365.25 days.
+
+```{r derive_os}
+clinical_selected[
+  ,
+  INT_DOD := suppressWarnings(
+    as.numeric(INT_DOD)
+  )
+]
+
+clinical_selected[
+  ,
+  INT_CONTACT := suppressWarnings(
+    as.numeric(INT_CONTACT)
+  )
+]
+
+clinical_selected[
+  ,
+  OS_event := fifelse(
+    DEAD %in% c("TRUE", "True"),
+    1L,
+    fifelse(
+      DEAD %in% c("FALSE", "False"),
+      0L,
+      NA_integer_
+    )
+  )
+]
+
+clinical_selected[
+  ,
+  SEQ_AGE_DAYS := AGE_NUM * 365.25
+]
+
+clinical_selected[
+  ,
+  OS_days := fifelse(
+    OS_event == 1L,
+    INT_DOD - SEQ_AGE_DAYS,
+    fifelse(
+      OS_event == 0L,
+      INT_CONTACT - SEQ_AGE_DAYS,
+      NA_real_
+    )
+  )
+]
+
+clinical_selected[
+  ,
+  OS_months := OS_days / 30.44
+]
+
+clinical_selected[
+  ,
+  OS_years := OS_days / 365.25
+]
+```
+
+## Retain usable overall survival
+
+```{r os_filter}
+cat("Before OS filter:", nrow(clinical_selected), "\n")
+
+cat(
+  "Missing/unknown OS:",
+  clinical_selected[
+    is.na(OS_event) | is.na(OS_days),
+    .N
+  ],
+  "\n"
+)
+
+cat(
+  "Nonpositive OS:",
+  clinical_selected[
+    !is.na(OS_days) &
+    OS_days <= 0,
+    .N
+  ],
+  "\n"
+)
+
+clinical_selected <- clinical_selected[
+  !is.na(OS_event) &
+  !is.na(OS_days) &
+  OS_days > 0
+]
+
+clinical_selected[
+  ,
+  OS_usable := 1L
+]
+
+cat(
+  "After OS filter:",
+  nrow(clinical_selected),
+  "\n"
+)
+
+print(
+  clinical_selected[
+    ,
+    .(
+      N = .N,
+      Deaths = sum(OS_event == 1L),
+      Censored = sum(OS_event == 0L)
+    ),
+    by = Group
+  ]
+)
+```
+
+# Genomic preprocessing
+
+## Restrict genomic data to the final clinical cohort
+
+```{r genomic_alignment}
+genomic_selected <- genomic[
+  SAMPLE_ID %in% clinical_selected$SAMPLE_ID
+]
+
+stopifnot(
+  uniqueN(genomic_selected$SAMPLE_ID) ==
+  uniqueN(clinical_selected$SAMPLE_ID)
+)
+
+cat(
+  "Genomic samples aligned to clinical cohort:",
+  nrow(genomic_selected),
+  "\n"
+)
+```
+
+## Identify all five genomic states
+
+The final manuscript analysis retains all encoded genomic states:
+
+- `Mt`: mutation
+- `Wd`: wild-type
+- `Ad`: amplification/gain
+- `Dd`: deletion/loss
+- `Nl` or `NL`: copy-number neutral
+
+```{r all_five_states}
+candidate_features <- grep(
+  "-(Mt|Wd|Ad|Dd|Nl|NL)$",
+  names(genomic_selected),
+  value = TRUE,
+  ignore.case = TRUE
+)
+
+cat(
+  "Candidate genomic features:",
+  length(candidate_features),
+  "\n"
+)
+
+state_label <- function(x) {
+  suffix <- sub(
+    "^.*-",
+    "",
+    x
+  )
+
+  suffix <- tolower(suffix)
+
+  fifelse(
+    suffix == "mt",
+    "Mt",
+    fifelse(
+      suffix == "wd",
+      "Wd",
+      fifelse(
+        suffix == "ad",
+        "Ad",
+        fifelse(
+          suffix == "dd",
+          "Dd",
+          "NL"
+        )
+      )
+    )
+  )
+}
+
+candidate_state_table <- data.table(
+  Feature = candidate_features
+)
+
+candidate_state_table[
+  ,
+  State := state_label(Feature)
+]
+
+cat("\nCandidate features by state:\n")
+
+print(
+  candidate_state_table[
+    ,
+    .N,
+    by = State
+  ][
+    order(State)
+  ]
+)
+```
+
+## REF feature coverage
+
+Feature evaluability is calculated in REF only. Missing values remain missing and are not interpreted as absence of an alteration.
+
+```{r ref_coverage}
+ref_ids <- clinical_selected[
+  Group == "REF_unreviewed",
+  SAMPLE_ID
+]
+
+genomic_ref <- genomic_selected[
+  SAMPLE_ID %in% ref_ids
+]
+
+feature_coverage_ref <- data.table(
+  Feature = candidate_features,
+  Coverage = sapply(
+    candidate_features,
+    function(feature) {
+      mean(
+        !is.na(
+          genomic_ref[[feature]]
+        )
+      )
+    }
+  )
+)
+
+feature_coverage_ref[
+  ,
+  State := state_label(Feature)
+]
+
+selected_features <- feature_coverage_ref[
+  Coverage >= 0.70,
+  Feature
+]
+
+cat(
+  "Features retained at >=70% REF coverage:",
+  length(selected_features),
+  "\n"
+)
+
+cat("\nSelected features by state:\n")
+
+print(
+  feature_coverage_ref[
+    Feature %in% selected_features,
+    .N,
+    by = State
+  ][
+    order(State)
+  ]
+)
+```
+
+# Final complete-case analysis matrices
+
+Patients must have nonmissing values for all selected genomic features.
+
+```{r final_complete_case}
+X_selected <- genomic_selected[
+  ,
+  ..selected_features
+]
+
+complete_index <- complete.cases(
+  X_selected
+)
+
+complete_ids <- genomic_selected[
+  complete_index,
+  SAMPLE_ID
+]
+
+clinical_complete <- clinical_selected[
+  SAMPLE_ID %in% complete_ids
+]
+
+genomic_complete <- genomic_selected[
+  SAMPLE_ID %in% complete_ids,
+  c(
+    "SAMPLE_ID",
+    selected_features
+  ),
+  with = FALSE
+]
+
+final_data <- merge(
+  clinical_complete,
+  genomic_complete,
+  by = "SAMPLE_ID",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+final_data[
+  Group == "REF_unreviewed",
+  Analysis_Group := "REF"
+]
+
+final_data[
+  Group == "CUP",
+  Analysis_Group := "CUP"
+]
+
+REF_final <- final_data[
+  Analysis_Group == "REF"
+]
+
+CUP_final <- final_data[
+  Analysis_Group == "CUP"
+]
+
+cat("\n===== FINAL ANALYSIS COHORT =====\n")
+
+cat(
+  "Features:",
+  length(selected_features),
+  "\n"
+)
+
+cat(
+  "REF:",
+  nrow(REF_final),
+  "\n"
+)
+
+cat(
+  "CUP:",
+  nrow(CUP_final),
+  "\n"
+)
+
+cat(
+  "Total:",
+  nrow(final_data),
+  "\n"
+)
+```
+
+# Final verification
+
+The expected final manuscript cohort is 46,802 REF patients, 1,433 CUP patients, and 1,200 genomic features.
+
+```{r final_verification}
+expected_ref <- 46802L
+expected_cup <- 1433L
+expected_features <- 1200L
+
+cat(
+  "REF expected / observed:",
+  expected_ref,
+  "/",
+  nrow(REF_final),
+  "\n"
+)
+
+cat(
+  "CUP expected / observed:",
+  expected_cup,
+  "/",
+  nrow(CUP_final),
+  "\n"
+)
+
+cat(
+  "Features expected / observed:",
+  expected_features,
+  "/",
+  length(selected_features),
+  "\n"
+)
+
+if (
+  nrow(REF_final) != expected_ref ||
+  nrow(CUP_final) != expected_cup ||
+  length(selected_features) != expected_features
+) {
+  warning(
+    paste(
+      "Final counts do not match the manuscript cohort.",
+      "Review source data version and preprocessing assumptions before modeling."
+    )
+  )
+}
+```
+
+# Save final reviewer-facing preprocessing outputs
+
+These files are the direct inputs for the downstream manuscript modeling script.
+
+```{r save_final_outputs}
+fwrite(
+  REF_final,
+  "REF_70pct_complete_case.csv"
+)
+
+fwrite(
+  CUP_final,
+  "CUP_70pct_complete_case.csv"
+)
+
+fwrite(
+  data.table(
+    Feature = selected_features
+  ),
+  "final_feature_list.csv"
+)
+
+fwrite(
+  clinical_selected,
+  "clinical_selected_post_OS_filter.csv"
+)
+
+cat("Final CUP/REF preprocessing outputs created.
+")
+```
+
+# Session information
+
+```{r session_info}
+sessionInfo()
+```

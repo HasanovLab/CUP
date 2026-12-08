@@ -1,0 +1,724 @@
+---
+title: "AACR GENIE Genomic Matrix Preprocessing"
+output: html_notebook
+---
+
+# 1. Setup
+
+```{r setup}
+library(data.table)
+library(dplyr)
+
+# Run this notebook from the directory containing the GENIE input files.
+# Required inputs are listed in the sections below.
+```
+
+## 2.1 Read clinical sample and patient files
+
+```{r clinical-read}
+
+# ------------------------------------------------------------
+# File paths
+# ------------------------------------------------------------
+
+clinical_sample_file <- "data_clinical_sample.txt"
+
+clinical_patient_file <- "data_clinical_patient.txt"
+
+
+# Confirm both files exist
+cat("Clinical sample file exists:",
+    file.exists(clinical_sample_file), "\n")
+
+cat("Clinical patient file exists:",
+    file.exists(clinical_patient_file), "\n")
+
+
+# ------------------------------------------------------------
+# Read clinical SAMPLE data
+# First 4 rows are GENIE/cBioPortal metadata
+# Row 5 contains the real column names
+# ------------------------------------------------------------
+
+clinical_sample <- fread(
+  clinical_sample_file,
+  skip = 4,
+  header = TRUE,
+  data.table = TRUE
+)
+
+
+# ------------------------------------------------------------
+# Read clinical PATIENT data
+# ------------------------------------------------------------
+
+clinical_patient <- fread(
+  clinical_patient_file,
+  skip = 4,
+  header = TRUE,
+  data.table = TRUE
+)
+
+
+# ------------------------------------------------------------
+# Basic QC
+# ------------------------------------------------------------
+
+cat("\n===== CLINICAL SAMPLE =====\n")
+cat("Rows:", nrow(clinical_sample), "\n")
+cat("Columns:", ncol(clinical_sample), "\n")
+cat("Unique SAMPLE_ID:",
+    uniqueN(clinical_sample$SAMPLE_ID), "\n")
+cat("Unique PATIENT_ID:",
+    uniqueN(clinical_sample$PATIENT_ID), "\n")
+
+cat("\nColumn names:\n")
+print(names(clinical_sample))
+
+
+cat("\n===== CLINICAL PATIENT =====\n")
+cat("Rows:", nrow(clinical_patient), "\n")
+cat("Columns:", ncol(clinical_patient), "\n")
+cat("Unique PATIENT_ID:",
+    uniqueN(clinical_patient$PATIENT_ID), "\n")
+
+cat("\nColumn names:\n")
+print(names(clinical_patient))
+```
+
+## 2.2 Clinical QC and merge
+
+```{r clinical-qc-merge}
+
+# ============================================================
+# Check missing identifiers
+# ============================================================
+
+cat("Missing SAMPLE_ID:",
+    sum(is.na(clinical_sample$SAMPLE_ID) |
+        clinical_sample$SAMPLE_ID == ""),
+    "\n")
+
+cat("Missing PATIENT_ID in sample file:",
+    sum(is.na(clinical_sample$PATIENT_ID) |
+        clinical_sample$PATIENT_ID == ""),
+    "\n")
+
+cat("Missing PATIENT_ID in patient file:",
+    sum(is.na(clinical_patient$PATIENT_ID) |
+        clinical_patient$PATIENT_ID == ""),
+    "\n")
+
+
+# ============================================================
+# Check duplicates
+# ============================================================
+
+cat("\nDuplicate SAMPLE_ID:",
+    sum(duplicated(clinical_sample$SAMPLE_ID)),
+    "\n")
+
+cat("Duplicate PATIENT_ID in patient table:",
+    sum(duplicated(clinical_patient$PATIENT_ID)),
+    "\n")
+
+
+# ============================================================
+# Make sure every sample's patient exists in patient table
+# ============================================================
+
+unmatched_patient_ids <- setdiff(
+  unique(clinical_sample$PATIENT_ID),
+  unique(clinical_patient$PATIENT_ID)
+)
+
+cat("\nSample-file patients not found in patient table:",
+    length(unmatched_patient_ids),
+    "\n")
+
+
+# ============================================================
+# Number of samples per patient
+# ============================================================
+
+samples_per_patient <- clinical_sample[
+  ,
+  .N,
+  by = PATIENT_ID
+]
+
+cat("\nSamples per patient:\n")
+print(table(samples_per_patient$N))
+
+
+# ============================================================
+# Merge SAMPLE + PATIENT clinical information
+# ============================================================
+
+clinical_clean <- merge(
+  clinical_sample,
+  clinical_patient,
+  by = "PATIENT_ID",
+  all.x = TRUE,
+  sort = FALSE
+)
+
+
+# ============================================================
+# Post-merge QC
+# ============================================================
+
+cat("\n===== MERGED CLINICAL DATA =====\n")
+
+cat("Rows:",
+    nrow(clinical_clean),
+    "\n")
+
+cat("Columns:",
+    ncol(clinical_clean),
+    "\n")
+
+cat("Unique SAMPLE_ID:",
+    uniqueN(clinical_clean$SAMPLE_ID),
+    "\n")
+
+cat("Unique PATIENT_ID:",
+    uniqueN(clinical_clean$PATIENT_ID),
+    "\n")
+
+
+# The merge must NOT change the number of sample rows
+stopifnot(
+  nrow(clinical_clean) == nrow(clinical_sample)
+)
+
+stopifnot(
+  uniqueN(clinical_clean$SAMPLE_ID) ==
+    uniqueN(clinical_sample$SAMPLE_ID)
+)
+
+
+# ============================================================
+# Save intermediate clinical dataset
+# ============================================================
+
+saveRDS(
+  clinical_clean,
+  "clinical_clean.rds"
+)
+
+fwrite(
+  clinical_clean,
+  "clinical_clean.txt",
+  sep = "\t",
+  quote = FALSE,
+  na = ""
+)
+
+cat("
+Clinical intermediate files created.
+")
+```
+
+# 3. Gene Panel Coverage
+
+```{r gene-panel-map}
+
+panel_dir <- "."
+
+panel_files <- list.files(
+  panel_dir,
+  pattern = "^data_gene_panel_",
+  full.names = TRUE
+)
+
+# Read stable_id + genes from every panel
+panel_gene_map <- rbindlist(lapply(panel_files, function(f) {
+
+  x <- readLines(f)
+
+  panel <- trimws(sub("^stable_id:\\s*", "", grep("^stable_id:", x, value = TRUE)))
+
+  gene_line <- grep("^gene_list:", x)
+  genes <- c(
+    sub("^gene_list:\\s*", "", x[gene_line]),
+    x[(gene_line + 1):length(x)]
+  )
+
+  genes <- unlist(strsplit(paste(genes, collapse = " "), "\\s+"))
+  genes <- genes[genes != ""]
+
+  data.table(
+    SEQ_ASSAY_ID = panel,
+    Hugo_Symbol = genes
+  )
+}))
+
+panel_gene_map <- unique(panel_gene_map)
+
+# QC
+cat("Panel files:", length(panel_files), "\n")
+cat("Panel IDs:", uniqueN(panel_gene_map$SEQ_ASSAY_ID), "\n")
+cat("Unique genes:", uniqueN(panel_gene_map$Hugo_Symbol), "\n")
+
+# Check whether every clinical assay has a panel file
+missing_panels <- setdiff(
+  unique(clinical_sample$SEQ_ASSAY_ID),
+  unique(panel_gene_map$SEQ_ASSAY_ID)
+)
+
+cat("Clinical assays without panel file:", length(missing_panels), "\n")
+
+if (length(missing_panels) > 0) {
+  print(missing_panels)
+}
+
+# Save
+saveRDS(
+  panel_gene_map,
+  "panel_gene_map.rds"
+)
+```
+
+## 3.2 Build sample-to-gene coverage map
+
+```{r sample-gene-coverage}
+
+sample_gene_coverage <- merge(
+  clinical_sample[, .(SAMPLE_ID, SEQ_ASSAY_ID)],
+  panel_gene_map,
+  by = "SEQ_ASSAY_ID",
+  allow.cartesian = TRUE
+)
+
+cat("Rows:", nrow(sample_gene_coverage), "\n")
+cat("Unique samples:", uniqueN(sample_gene_coverage$SAMPLE_ID), "\n")
+cat("Unique genes:", uniqueN(sample_gene_coverage$Hugo_Symbol), "\n")
+```
+
+# 4. Oncogenic Mutation Data
+
+```{r mutation-data}
+
+mut_positive <- fread(
+  "GENIE_full_mutations_OncoKB_oncogenic_only.txt",
+  select = c("Tumor_Sample_Barcode", "Hugo_Symbol")
+)
+
+# Rename sample ID to match clinical/panel data
+setnames(
+  mut_positive,
+  "Tumor_Sample_Barcode",
+  "SAMPLE_ID"
+)
+
+# One row per sample × gene
+# If a sample has several oncogenic mutations in the same gene,
+# it still counts as Mt = 1 only once
+mut_positive <- unique(
+  mut_positive[, .(SAMPLE_ID, Hugo_Symbol)]
+)
+
+cat("Unique oncogenic sample-gene pairs:",
+    nrow(mut_positive), "\n")
+
+cat("Samples with >=1 oncogenic mutation:",
+    uniqueN(mut_positive$SAMPLE_ID), "\n")
+
+cat("Genes with >=1 oncogenic mutation:",
+    uniqueN(mut_positive$Hugo_Symbol), "\n")
+```
+# 5. CNA Data
+
+```{r inspect-cna}
+
+cna_file <- "data_CNA.txt"
+
+cat("File exists:", file.exists(cna_file), "\n")
+cat("File size GB:",
+    round(file.info(cna_file)$size / 1024^3, 2),
+    "\n")
+
+# Read only first 3 rows
+cna_test <- fread(cna_file, nrows = 3)
+
+cat("Columns:", ncol(cna_test), "\n")
+print(names(cna_test)[1:min(15, ncol(cna_test))])
+
+cna_test[, 1:min(8, ncol(cna_test)), with = FALSE]
+```
+
+## 5.1 CNA sample and gene QC
+
+```{r cna-qc}
+
+# CNA sample IDs are all column names after Hugo_Symbol
+cna_samples <- names(cna_test)[-1]
+
+# Read only the gene column
+cna_genes <- fread(
+  cna_file,
+  select = "Hugo_Symbol"
+)$Hugo_Symbol
+
+cat("CNA samples:", length(cna_samples), "\n")
+cat("CNA genes:", length(cna_genes), "\n")
+cat("Unique CNA genes:", uniqueN(cna_genes), "\n")
+
+cat(
+  "CNA samples found in clinical data:",
+  sum(cna_samples %in% clinical_sample$SAMPLE_ID),
+  "\n"
+)
+
+cat(
+  "CNA samples NOT found in clinical data:",
+  sum(!cna_samples %in% clinical_sample$SAMPLE_ID),
+  "\n"
+)
+```
+
+## 5.2 Load full CNA matrix
+
+```{r load-cna}
+
+cna <- fread(cna_file)
+
+cat("Rows (genes):", nrow(cna), "\n")
+cat("Sample columns:", ncol(cna) - 1, "\n")
+
+# Gene names
+cna_gene_names <- cna$Hugo_Symbol
+
+# Convert CNA values to matrix
+cna_mat <- as.matrix(
+  cna[, -"Hugo_Symbol"]
+)
+
+rownames(cna_mat) <- cna_gene_names
+
+cat("CNA matrix dimensions:\n")
+print(dim(cna_mat))
+```
+
+## 5.3 Create CNA states
+
+```{r cna-states}
+
+Ad <- ifelse(is.na(cna_mat), NA_integer_, as.integer(cna_mat > 0))
+Dd <- ifelse(is.na(cna_mat), NA_integer_, as.integer(cna_mat < 0))
+Nl <- ifelse(is.na(cna_mat), NA_integer_, as.integer(cna_mat == 0))
+
+dimnames(Ad) <- dimnames(cna_mat)
+dimnames(Dd) <- dimnames(cna_mat)
+dimnames(Nl) <- dimnames(cna_mat)
+
+cat("Amplification/gain:", sum(Ad == 1, na.rm = TRUE), "\n")
+cat("Deletion/loss:", sum(Dd == 1, na.rm = TRUE), "\n")
+cat("Neutral:", sum(Nl == 1, na.rm = TRUE), "\n")
+cat("Missing CNA values:", sum(is.na(cna_mat)), "\n")
+```
+
+# 6. Build Final Genomic Matrix
+
+```{r build-final-matrix}
+
+# Genes from mutation panels + CNA + reported oncogenic mutations
+all_genes <- unique(c(
+  panel_gene_map$Hugo_Symbol,
+  cna_gene_names,
+  mut_positive$Hugo_Symbol
+))
+
+samples <- clinical_sample$SAMPLE_ID
+
+features <- as.vector(
+  t(outer(all_genes, c("Mt","Wd","Ad","Dd","Nl"), paste, sep="-"))
+)
+
+count_matrix <- matrix(
+  NA_integer_,
+  nrow = length(features),
+  ncol = length(samples),
+  dimnames = list(features, samples)
+)
+
+cat("Genes:", length(all_genes), "\n")
+cat("Features:", length(features), "\n")
+cat("Samples:", length(samples), "\n")
+cat("Matrix dimensions:", dim(count_matrix), "\n")
+```
+
+## 6.1 Initialize mutation states from gene-panel coverage
+
+```{r initialize-mutation-states}
+
+# For each exact sequencing assay:
+# assayed genes start as Mt = 0 and Wd = 1
+# unassayed genes remain NA
+
+for (p in unique(clinical_sample$SEQ_ASSAY_ID)) {
+
+  genes_p <- panel_gene_map[
+    SEQ_ASSAY_ID == p,
+    Hugo_Symbol
+  ]
+
+  samples_p <- clinical_sample[
+    SEQ_ASSAY_ID == p,
+    SAMPLE_ID
+  ]
+
+  count_matrix[
+    paste0(genes_p, "-Mt"),
+    samples_p
+  ] <- 0L
+
+  count_matrix[
+    paste0(genes_p, "-Wd"),
+    samples_p
+  ] <- 1L
+}
+
+cat("Mutation panel initialization complete.\n")
+```
+
+## 6.2 Add OncoKB oncogenic mutations
+
+```{r add-oncogenic-mutations}
+
+# Keep all reported OncoKB Oncogenic / Likely Oncogenic mutations
+mut_positive_final <- unique(
+  mut_positive[
+    SAMPLE_ID %in% samples,
+    .(SAMPLE_ID, Hugo_Symbol)
+  ]
+)
+
+cat(
+  "Oncogenic sample-gene pairs retained:",
+  nrow(mut_positive_final),
+  "\n"
+)
+
+# Set Mt = 1
+idx_mt <- cbind(
+  match(
+    paste0(mut_positive_final$Hugo_Symbol, "-Mt"),
+    rownames(count_matrix)
+  ),
+  match(
+    mut_positive_final$SAMPLE_ID,
+    colnames(count_matrix)
+  )
+)
+
+count_matrix[idx_mt] <- 1L
+
+
+# Set Wd = 0
+idx_wd <- cbind(
+  match(
+    paste0(mut_positive_final$Hugo_Symbol, "-Wd"),
+    rownames(count_matrix)
+  ),
+  match(
+    mut_positive_final$SAMPLE_ID,
+    colnames(count_matrix)
+  )
+)
+
+count_matrix[idx_wd] <- 0L
+
+cat(
+  "Mt = 1:",
+  sum(count_matrix[grep("-Mt$", rownames(count_matrix)), ] == 1,
+      na.rm = TRUE),
+  "\n"
+)
+
+cat(
+  "Wd = 0:",
+  sum(count_matrix[grep("-Wd$", rownames(count_matrix)), ] == 0,
+      na.rm = TRUE),
+  "\n"
+)
+
+
+# QC
+cat("Mt = 1:",
+    sum(count_matrix[grep("-Mt$", rownames(count_matrix)), ] == 1,
+        na.rm = TRUE),
+    "\n")
+
+cat("Wd = 0:",
+    sum(count_matrix[grep("-Wd$", rownames(count_matrix)), ] == 0,
+        na.rm = TRUE),
+    "\n")
+```
+## 6.3 Add CNA states
+
+```{r add-cna-states}
+
+# Samples and genes that have CNA data
+cna_samples <- colnames(cna_mat)
+cna_genes   <- rownames(cna_mat)
+
+# Amplification / gain
+count_matrix[
+  paste0(cna_genes, "-Ad"),
+  cna_samples
+] <- Ad
+
+# Deletion / loss
+count_matrix[
+  paste0(cna_genes, "-Dd"),
+  cna_samples
+] <- Dd
+
+# Copy-number neutral
+count_matrix[
+  paste0(cna_genes, "-Nl"),
+  cna_samples
+] <- Nl
+
+cat("CNA data added to final matrix.\n")
+
+# QC
+cat("Ad = 1:",
+    sum(count_matrix[grep("-Ad$", rownames(count_matrix)), ] == 1,
+        na.rm = TRUE), "\n")
+
+cat("Dd = 1:",
+    sum(count_matrix[grep("-Dd$", rownames(count_matrix)), ] == 1,
+        na.rm = TRUE), "\n")
+
+cat("Nl = 1:",
+    sum(count_matrix[grep("-Nl$", rownames(count_matrix)), ] == 1,
+        na.rm = TRUE), "\n")
+```
+
+## 6.4 Final genomic matrix QC
+
+```{r final-genomic-qc}
+
+cat("Matrix dimensions:", dim(count_matrix), "\n")
+cat("Unique samples:", uniqueN(colnames(count_matrix)), "\n")
+cat("Unique features:", uniqueN(rownames(count_matrix)), "\n")
+cat("Unique genes:", length(all_genes), "\n")
+
+# Feature row positions
+mt_rows <- seq(1, nrow(count_matrix), by = 5)
+wd_rows <- seq(2, nrow(count_matrix), by = 5)
+ad_rows <- seq(3, nrow(count_matrix), by = 5)
+dd_rows <- seq(4, nrow(count_matrix), by = 5)
+nl_rows <- seq(5, nrow(count_matrix), by = 5)
+
+cat("\nMutation positives:",
+    sum(count_matrix[mt_rows, ] == 1, na.rm = TRUE), "\n")
+
+cat("Mutation Mt = 0:",
+    sum(count_matrix[mt_rows, ] == 0, na.rm = TRUE), "\n")
+
+cat("Mutation Wd = 0:",
+    sum(count_matrix[wd_rows, ] == 0, na.rm = TRUE), "\n")
+
+cat("Mutation Wd = 1:",
+    sum(count_matrix[wd_rows, ] == 1, na.rm = TRUE), "\n")
+# CNA QC
+cat("\nAd = 1:",
+    sum(count_matrix[ad_rows, ] == 1, na.rm = TRUE), "\n")
+
+cat("Dd = 1:",
+    sum(count_matrix[dd_rows, ] == 1, na.rm = TRUE), "\n")
+
+cat("Nl = 1:",
+    sum(count_matrix[nl_rows, ] == 1, na.rm = TRUE), "\n")
+
+# Check a few features visually
+count_matrix[
+  1:10,
+  1:10
+]
+```
+# 7. Save Final Genomic Matrix
+
+```{r save-final-matrix}
+
+# Transpose: samples become rows, genomic features become columns
+final_genomic <- as.data.table(
+  t(count_matrix),
+  keep.rownames = "SAMPLE_ID"
+)
+
+cat("Final rows:", nrow(final_genomic), "\n")
+cat("Final genomic features:", ncol(final_genomic) - 1, "\n")
+
+# Save CSV
+output_file <- "GENIE_genomic_matrix.csv"
+
+fwrite(
+  final_genomic,
+  output_file,
+  na = "NA"
+)
+
+cat("Saved to:\n", output_file, "\n")
+```
+
+## 7.1 Save clinical data in the same sample order
+
+```{r save-clinical-data}
+
+# Reorder clinical data to exactly match genomic matrix SAMPLE_ID order
+clinical_final <- clinical_clean[
+  match(final_genomic$SAMPLE_ID, clinical_clean$SAMPLE_ID)
+]
+
+# QC
+cat("Clinical rows:", nrow(clinical_final), "\n")
+cat("Genomic rows:", nrow(final_genomic), "\n")
+
+cat(
+  "Sample order identical:",
+  identical(
+    clinical_final$SAMPLE_ID,
+    final_genomic$SAMPLE_ID
+  ),
+  "\n"
+)
+
+# Stop if anything is mismatched
+stopifnot(
+  nrow(clinical_final) == nrow(final_genomic),
+  identical(
+    clinical_final$SAMPLE_ID,
+    final_genomic$SAMPLE_ID
+  )
+)
+
+# Save clinical CSV
+clinical_output <- "GENIE_clinical_data.csv"
+
+fwrite(
+  clinical_final,
+  clinical_output,
+  na = "NA"
+)
+
+cat("Clinical data saved to:\n", clinical_output, "\n")
+```
+## 7.2 Clinical column names
+
+```{r clinical-column-names}
+
+cat("Number of clinical columns:",
+    ncol(clinical_final),
+    "\n\n")
+
+cat("Clinical column names:\n")
+
+print(
+  names(clinical_final)
+)
+```
